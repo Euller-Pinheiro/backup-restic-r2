@@ -6,6 +6,7 @@
 #   mysql     <nome> <banco> [argumentos extras do mysqldump...]
 #   postgres  <nome> <banco> [argumentos extras do pg_dump...]
 #   mongodb   <nome> <banco|todos> [argumentos extras do mongodump...]
+#   redis     <nome> <host:porta|/caminho/do.sock> [argumentos extras do redis-cli...]
 # Linhas vazias e começando com # são ignoradas.
 #
 # Regras:
@@ -13,6 +14,8 @@
 #   - MySQL/MariaDB: mysqldump --single-transaction (sem travar tabelas InnoDB), comprimido.
 #   - PostgreSQL: pg_dump -Fc (formato custom, já comprimido).
 #   - MongoDB: mongodump --archive --gzip (um arquivo só) + conferência do formato.
+#   - Redis: redis-cli --rdb (o servidor gera um snapshot RDB e o envia como para uma
+#     réplica) + conferência do cabeçalho e, se existir, redis-check-rdb.
 #   - Cada dump é escrito num arquivo temporário e só substitui o anterior se terminar OK.
 #   - Sai com código != 0 se QUALQUER dump falhar (o backup-run.sh então não marca sucesso).
 set -uo pipefail
@@ -24,6 +27,9 @@ LOG_FILE="${LOG_FILE:-/var/log/backup-restic.log}"
 MYSQLDUMP="${MYSQLDUMP:-mysqldump}"
 PG_DUMP="${PG_DUMP:-pg_dump}"
 MONGODUMP="${MONGODUMP:-mongodump}"
+REDIS_CLI="${REDIS_CLI:-redis-cli}"
+# Deixe vazio (REDIS_CHECK_RDB=) se o redis-check-rdb local for mais antigo que o servidor
+REDIS_CHECK_RDB="${REDIS_CHECK_RDB-redis-check-rdb}"
 
 log() { printf '%s [dumps] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG_FILE" >&2; }
 
@@ -93,6 +99,36 @@ dump_mongodb() {
     mv -f "$tmp" "$destino" && ok mongodb "$nome"
 }
 
+# Um RDB começa com "REDIS" seguido da versão do formato em 4 dígitos (ex.: REDIS0011).
+rdb_valido() {
+    [[ "$(head -c 9 "$1" 2>/dev/null)" =~ ^REDIS[0-9]{4}$ ]] || return 1
+    if [[ -n "$REDIS_CHECK_RDB" ]] && command -v "$REDIS_CHECK_RDB" >/dev/null; then
+        "$REDIS_CHECK_RDB" "$1" >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+dump_redis() {
+    local nome="$1" alvo="$2"; shift 2
+    local destino="$DUMP_DIR/redis-$nome.rdb" tmp="$DUMP_DIR/.redis-$nome.tmp"
+    local conexao=()
+    case "$alvo" in
+        /*)        conexao=( -s "$alvo" ) ;;                     # socket Unix
+        *:[0-9]*)  conexao=( -h "${alvo%:*}" -p "${alvo##*:}" ) ;;
+        *)         erro redis "$nome" "alvo inválido '$alvo' (use host:porta ou /caminho/do.sock)"; return ;;
+    esac
+    # A senha vem de REDISCLI_AUTH no backup.env, nunca da linha de comando (apareceria no ps)
+    rm -f "$tmp"
+    if ! "$REDIS_CLI" "${conexao[@]}" "$@" --rdb "$tmp" >>"$LOG_FILE" 2>&1; then
+        erro redis "$nome" "redis-cli --rdb falhou"; rm -f "$tmp"; return
+    fi
+    if ! rdb_valido "$tmp"; then
+        erro redis "$nome" "arquivo gerado não é um RDB válido"; rm -f "$tmp"; return
+    fi
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$destino" && ok redis "$nome"
+}
+
 mkdir -p "$DUMP_DIR" && chmod 700 "$DUMP_DIR"
 if [[ ! -f "$DUMPS_CONF" ]]; then
     log "sem $DUMPS_CONF: nenhum banco para exportar"
@@ -114,7 +150,8 @@ while read -r tipo nome resto || [[ -n "${tipo:-}" ]]; do
         mysql)    dump_mysql    "$nome" "${args[@]}" ;;
         postgres) dump_postgres "$nome" "${args[@]}" ;;
         mongodb)  dump_mongodb  "$nome" "${args[@]}" ;;
-        *)        erro "$tipo" "$nome" "tipo desconhecido (use sqlite, mysql, postgres ou mongodb)" ;;
+        redis)    dump_redis    "$nome" "${args[@]}" ;;
+        *)        erro "$tipo" "$nome" "tipo desconhecido (use sqlite, mysql, postgres, mongodb ou redis)" ;;
     esac
 done < "$DUMPS_CONF"
 
