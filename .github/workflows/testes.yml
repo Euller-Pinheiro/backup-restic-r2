@@ -14,8 +14,9 @@ jobs:
       - name: Dependências
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q restic sqlite3 shellcheck
+          sudo apt-get install -y -q restic sqlite3 shellcheck redis-server
           restic version
+          redis-server --version
       - name: ShellCheck
         run: shellcheck -S warning bin/*.sh install.sh tests/test.sh
       - name: Teste de ponta a ponta
