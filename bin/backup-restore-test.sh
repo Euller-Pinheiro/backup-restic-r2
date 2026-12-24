@@ -5,6 +5,9 @@
 #   SQLite   -> PRAGMA integrity_check = ok
 #   MySQL    -> gzip íntegro e contém "Dump completed"
 #   Postgres -> pg_restore --list funciona (se pg_restore existir)
+#   MongoDB  -> gzip íntegro e começa com o número mágico do archive
+#               (+ mongorestore --dryRun, se existir)
+#   Redis    -> cabeçalho REDISnnnn (+ redis-check-rdb, se existir)
 #
 # Backup que nunca foi restaurado é só esperança. Rode isto depois de instalar
 # e de tempos em tempos (ex.: uma vez por mês).
@@ -42,6 +45,18 @@ while IFS= read -r -d '' f; do
             if ! command -v pg_restore >/dev/null; then echo "  ?      $(basename "$f") (pg_restore não instalado)"
             elif pg_restore --list "$f" >/dev/null 2>&1; then echo "  ok     $(basename "$f")"
             else echo "  FALHA  $(basename "$f"): pg_restore não consegue ler"; falhas=$((falhas + 1)); fi ;;
+        *.archive.gz)
+            if ! gzip -t "$f" 2>/dev/null || [[ "$(zcat "$f" | head -c 4 | od -An -tx1 | tr -d ' \n')" != "6de29981" ]]; then
+                echo "  FALHA  $(basename "$f"): não é um archive do mongodump"; falhas=$((falhas + 1))
+            elif command -v mongorestore >/dev/null && ! mongorestore --quiet --dryRun --gzip "--archive=$f" >/dev/null 2>&1; then
+                echo "  FALHA  $(basename "$f"): mongorestore --dryRun não consegue ler"; falhas=$((falhas + 1))
+            else echo "  ok     $(basename "$f")"; fi ;;
+        *.rdb)
+            if [[ ! "$(head -c 9 "$f")" =~ ^REDIS[0-9]{4}$ ]]; then
+                echo "  FALHA  $(basename "$f"): cabeçalho RDB inválido"; falhas=$((falhas + 1))
+            elif command -v redis-check-rdb >/dev/null && ! redis-check-rdb "$f" >/dev/null 2>&1; then
+                echo "  FALHA  $(basename "$f"): redis-check-rdb encontrou erro"; falhas=$((falhas + 1))
+            else echo "  ok     $(basename "$f")"; fi ;;
         *) total=$((total - 1)) ;;
     esac
 done < <(find "$alvo" -type f -print0)
