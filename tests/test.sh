@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034  # variáveis lidas dentro das expressões passadas a ok() (eval)
 # Teste de ponta a ponta do kit (repositório restic LOCAL, sem nuvem).
-# Requer: restic, sqlite3, gzip, flock.   Uso: ./tests/test.sh
+# Requer: restic, sqlite3, gzip, flock. Opcional: redis-server (parte 10).   Uso: ./tests/test.sh
 set -uo pipefail
 
 RAIZ_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -177,6 +177,99 @@ ok "uso sem argumentos sai com 2"          '[[ $rc -eq 2 ]]'
 cp "$T/backup.env.sem-aviso" "$CONF/backup.env"
 env -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID backup-notify.sh falha "x"; rc=$?
 ok "sem configuração não envia nada (0)"   '[[ $rc -eq 0 && $(pedidos) -eq $m ]]'
+
+echo "10. MongoDB (mongodump falso) e Redis (servidor real)"
+# mongodump falso: grava um archive com o número mágico certo, ou simula erros
+cat > "$T/fakebin/mongodump" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_MONGO_ARGS"
+arq=""; for a in "$@"; do [[ "$a" == --archive=* ]] && arq="${a#--archive=}"; done
+case "${FAKE_MONGO:-ok}" in
+    falha) echo "Failed: can't create session: connection refused" >&2; exit 1 ;;
+    lixo)  echo "isto não é um archive" | gzip > "$arq" ;;
+    *)     { printf '\x6d\xe2\x99\x81'; echo "conteúdo do archive"; } | gzip > "$arq" ;;
+esac
+EOF
+chmod +x "$T/fakebin/mongodump"
+export FAKE_MONGO_ARGS="$T/mongodump.args"
+porta_livre() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
+redis_pids=()
+trap 'kill "$tg_pid" "${redis_pids[@]}" 2>/dev/null; rm -rf "$T"' EXIT
+subir_redis() {  # subir_redis <porta> <pasta> [args...]
+    local porta="$1" dir="$2"; shift 2
+    mkdir -p "$dir"
+    redis-server --port "$porta" --bind 127.0.0.1 --dir "$dir" --save '' --appendonly no \
+        --repl-diskless-sync-delay 0 "$@" >"$dir/redis.log" 2>&1 &
+    redis_pids+=($!)
+    for _ in $(seq 50); do redis-cli -p "$porta" ping >/dev/null 2>&1 && return 0; sleep 0.1; done
+    return 1
+}
+
+cp "$CONF/dumps.conf" "$T/dumps.conf.base"
+cat >> "$CONF/dumps.conf" <<EOF
+mongodb loja   loja --readPreference=secondaryPreferred
+mongodb geral  todos --oplog
+EOF
+tem_redis=0
+if command -v redis-server >/dev/null && command -v redis-cli >/dev/null; then
+    tem_redis=1
+    rport="$(porta_livre)"
+    subir_redis "$rport" "$T/redis1" || echo "  (redis-server não subiu)"
+    redis-cli -p "$rport" set pedido:42 "pago" >/dev/null
+    redis-cli -p "$rport" rpush fila:emails a b c >/dev/null
+    echo "redis   cache  127.0.0.1:$rport" >> "$CONF/dumps.conf"
+else
+    echo "  [pulado] redis-server não instalado: só o MongoDB será testado"
+fi
+
+backup-run.sh 2>/dev/null; rc=$?
+ok "backup com MongoDB e Redis termina OK"   '[[ $rc -eq 0 ]]'
+ok "dumps mongodb-*.archive.gz gerados"      '[[ -s $T/dumps/mongodb-loja.archive.gz && -s $T/dumps/mongodb-geral.archive.gz ]]'
+ok "banco escolhido vira --db, com args"     'grep -q -- "--archive=.*--gzip --db=loja --readPreference=secondaryPreferred" "$T/mongodump.args"'
+ok "\"todos\" exporta sem --db (com --oplog)" 'grep -- "--oplog" "$T/mongodump.args" | grep -vq -- "--db="'
+if (( tem_redis )); then
+    ok "dump redis-cache.rdb gerado (600)"   '[[ -s $T/dumps/redis-cache.rdb && $(stat -c %a $T/dumps/redis-cache.rdb) == 600 ]]'
+fi
+backup-restore-test.sh > "$T/restore2.out" 2>&1; rc=$?
+ok "restore-test confere o MongoDB"          '[[ $rc -eq 0 ]] && grep -q "ok     mongodb-loja.archive.gz" "$T/restore2.out"'
+if (( tem_redis )); then
+    ok "restore-test confere o Redis"        'grep -q "ok     redis-cache.rdb" "$T/restore2.out"'
+    # Prova real: sobe um Redis novo a partir do RDB que voltou do snapshot
+    mkdir -p "$T/r2" && restic restore latest --target "$T/r2" --include "$T/dumps/redis-cache.rdb" >/dev/null 2>&1
+    rport2="$(porta_livre)"
+    mkdir -p "$T/redis2" && cp "$T/r2$T/dumps/redis-cache.rdb" "$T/redis2/dump.rdb"
+    subir_redis "$rport2" "$T/redis2" --dbfilename dump.rdb
+    ok "Redis restaurado tem as chaves"      '[[ "$(redis-cli -p $rport2 get pedido:42)" == pago && "$(redis-cli -p $rport2 llen fila:emails)" == 3 ]]'
+fi
+
+h_mongo="$(sha256sum < "$T/dumps/mongodb-loja.archive.gz")"
+FAKE_MONGO=lixo backup-run.sh 2>/dev/null; rc=$?
+ok "mongodump que grava lixo -> erro"        '[[ $rc -ne 0 ]] && grep -q "não é um archive do mongodump" "$T/backup.log"'
+ok "archive bom anterior é mantido"          '[[ "$(sha256sum < $T/dumps/mongodb-loja.archive.gz)" == "$h_mongo" ]]'
+FAKE_MONGO=falha backup-run.sh 2>/dev/null; rc=$?
+ok "mongodump que falha -> erro"             '[[ $rc -ne 0 ]] && grep -q "ERRO  mongodb loja: mongodump falhou" "$T/backup.log"'
+
+if (( tem_redis )); then
+    h_redis="$(sha256sum < "$T/dumps/redis-cache.rdb")"
+    sed -i "s#^redis   cache  .*#redis   cache  127.0.0.1:1#" "$CONF/dumps.conf"
+    backup-run.sh 2>/dev/null; rc=$?
+    ok "Redis fora do ar -> erro"            '[[ $rc -ne 0 ]] && grep -q "ERRO  redis cache: redis-cli --rdb falhou" "$T/backup.log"'
+    ok "RDB bom anterior é mantido"          '[[ "$(sha256sum < $T/dumps/redis-cache.rdb)" == "$h_redis" ]]'
+fi
+cp "$T/dumps.conf.base" "$CONF/dumps.conf"
+echo "redis   torto  localhost" >> "$CONF/dumps.conf"
+backup-run.sh 2>/dev/null; rc=$?
+ok "alvo do Redis sem porta é recusado"      '[[ $rc -ne 0 ]] && grep -q "alvo inválido .localhost." "$T/backup.log"'
+cp "$T/dumps.conf.base" "$CONF/dumps.conf"
+
+# Dumps corrompidos dentro do snapshot precisam ser apontados pelo restore-test
+echo "lixo" > "$T/dumps/redis-antigo.rdb"
+echo "lixo" | gzip > "$T/dumps/mongodb-antigo.archive.gz"
+backup-run.sh 2>/dev/null
+backup-restore-test.sh > "$T/restore3.out" 2>&1; rc=$?
+ok "restore-test reprova RDB corrompido"     '[[ $rc -ne 0 ]] && grep -q "FALHA  redis-antigo.rdb" "$T/restore3.out"'
+ok "restore-test reprova archive corrompido" 'grep -q "FALHA  mongodb-antigo.archive.gz" "$T/restore3.out"'
+rm -f "$T/dumps/redis-antigo.rdb" "$T/dumps/mongodb-antigo.archive.gz"
 
 echo
 if (( falhas > 0 )); then echo "$falhas verificação(ões) falharam"; exit 1; fi
