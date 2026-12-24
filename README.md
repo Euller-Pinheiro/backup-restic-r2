@@ -15,7 +15,7 @@ Kit de backup para servidores Linux. Exporta os bancos de dados de forma consist
 
 | Problema comum | O que o kit faz |
 |---|---|
-| Copiar o arquivo do banco com o app rodando gera cópia corrompida | SQLite via `.backup` seguido de `PRAGMA integrity_check`. MySQL/MariaDB via `mysqldump --single-transaction`. PostgreSQL via `pg_dump -Fc`. |
+| Copiar o arquivo do banco com o app rodando gera cópia corrompida | SQLite via `.backup` seguido de `PRAGMA integrity_check`. MySQL/MariaDB via `mysqldump --single-transaction`. PostgreSQL via `pg_dump -Fc`. MongoDB via `mongodump --archive --gzip`. Redis via `redis-cli --rdb`, que pede um snapshot ao próprio servidor. |
 | Um dump falha e substitui o bom de ontem | Cada dump é escrito num arquivo temporário e só substitui o anterior se passar na verificação. |
 | O backup para de rodar e ninguém percebe | Uma marca de sucesso só é gravada se **todas** as etapas derem certo. O Zabbix lê a idade dela e alerta. |
 | Backup que nunca foi restaurado | `backup-restore-test.sh` restaura os dumps do último snapshot e confere cada um. |
@@ -28,7 +28,7 @@ Kit de backup para servidores Linux. Exporta os bancos de dados de forma consist
 ## O que vem no kit
 
 ```
-bin/backup-dumps.sh          dumps consistentes (sqlite, mysql, postgres)
+bin/backup-dumps.sh          dumps consistentes (sqlite, mysql, postgres, mongodb, redis)
 bin/backup-run.sh            ciclo: dumps -> restic backup -> retenção -> marca de sucesso
 bin/backup-check.sh          verificação do repositório
 bin/backup-restore-test.sh   restaura e confere os dumps do último snapshot
@@ -54,7 +54,10 @@ sudo ./install.sh
    mysql     erp          erp_producao
    mysql     zabbix       zabbix --ignore-table=zabbix.history --ignore-table=zabbix.trends
    postgres  site         site_producao
+   mongodb   loja         loja
+   redis     cache        127.0.0.1:6379
    ```
+   MongoDB e Redis têm detalhes próprios de senha e restauração: veja [MongoDB e Redis](#mongodb-e-redis).
 3. **Guarde a senha** de `/etc/backup-restic/restic-password` **fora do servidor**. Sem ela não há restauração. Se o seu cofre de senhas roda nesse mesmo servidor, guarde a senha também fora do cofre.
 4. **Teste:**
    ```bash
@@ -109,6 +112,47 @@ Veja: tail -50 /var/log/backup-restic.log
 | Tempo máximo de 20 s e erro de envio ignorado | O Telegram fora do ar nunca pode travar nem derrubar o backup. O erro fica registrado no log. |
 | Texto puro, sem Markdown | Nada na mensagem precisa ser escapado, então um nome de arquivo com `_` ou `*` não quebra o envio. |
 
+## MongoDB e Redis
+
+Nenhum dos dois deve ser copiado direto da pasta de dados com o serviço rodando: os arquivos mudam durante a cópia e o resultado pode não abrir. Os dois têm uma forma oficial de exportar uma cópia consistente, e é essa que o kit usa.
+
+### MongoDB
+
+```
+mongodb   loja    loja   --config=/etc/backup-restic/mongodump.yaml
+mongodb   geral   todos  --config=/etc/backup-restic/mongodump.yaml --oplog
+```
+
+- Cada linha vira um arquivo só, `mongodb-<nome>.archive.gz`, gerado com `mongodump --archive --gzip`. Um arquivo único é mais simples de guardar, conferir e restaurar do que uma pasta com um `.bson` por coleção.
+- `todos` exporta a instância inteira. Num **replica set**, acrescente `--oplog`: o mongodump grava também as operações feitas durante o dump, e a restauração com `--oplogReplay` volta a um único instante consistente. Essa opção só existe para o dump completo.
+- **Senha fora da linha de comando.** Uma `--uri` com senha em `dumps.conf` apareceria no `ps`. Use `--config` com um arquivo `chmod 600`:
+  ```yaml
+  # /etc/backup-restic/mongodump.yaml
+  uri: mongodb://backup:SENHA@127.0.0.1:27017/?authSource=admin
+  ```
+  O usuário `backup` precisa só do papel `backup` do MongoDB.
+- **Conferência:** o kit só aceita o arquivo se o gzip estiver íntegro e o conteúdo começar com o número mágico do formato archive (`0x8199e26d`). O `backup-restore-test.sh` faz o mesmo e, se o `mongorestore` estiver instalado, roda um `--dryRun`.
+- **Restaurar:**
+  ```bash
+  mongorestore --gzip --archive=mongodb-loja.archive.gz --nsInclude='loja.*' --drop
+  mongorestore --gzip --archive=mongodb-geral.archive.gz --oplogReplay      # dump com --oplog
+  ```
+
+### Redis
+
+```
+redis     cache   127.0.0.1:6379
+redis     filas   /run/redis/redis-server.sock
+```
+
+- O `redis-cli --rdb` pede ao servidor um snapshot pelo mesmo caminho que uma réplica usa para sincronizar. O Redis gera o RDB de um instante só, sem parar de atender, e o arquivo chega pela rede. Assim não dependemos do `dump.rdb` em disco, que pode estar velho ou nem existir, se `save` estiver desligado.
+- O alvo é `host:porta` ou o caminho do socket Unix. A senha vai em `REDISCLI_AUTH`, no `backup.env`, que o `redis-cli` lê do ambiente sem aparecer no `ps`. Com ACL, o usuário precisa poder rodar `SYNC` e `REPLCONF`.
+- Serviços gerenciados na nuvem costumam bloquear o `SYNC`. Nesse caso, use o snapshot do próprio provedor.
+- Um Redis **sem** dados que importam (só cache) não precisa de backup: não coloque na lista.
+- O dump espera o `repl-diskless-sync-delay` do servidor, 5 s por padrão, antes de começar.
+- **Conferência:** cabeçalho `REDIS` + versão (ex.: `REDIS0011`) e, se existir, `redis-check-rdb`. Se o servidor for de uma versão mais nova que o `redis-check-rdb` local, deixe `REDIS_CHECK_RDB=` vazio no `backup.env`.
+- **Restaurar:** pare o Redis, copie o arquivo para a pasta de dados com o nome de `dbfilename` (normalmente `/var/lib/redis/dump.rdb`, dono `redis`) e suba de novo. **Atenção:** com `appendonly yes`, o Redis carrega o AOF e **ignora** o RDB. Desligue o AOF para subir com o RDB e ligue de novo depois com `CONFIG SET appendonly yes`, que reescreve o AOF a partir dos dados carregados.
+
 ## Restaurar
 
 ```bash
@@ -123,6 +167,7 @@ restic restore latest --target /tmp/restaurado --include /opt/app1
 
 - a instalação;
 - os dumps e o primeiro backup;
+- **MongoDB** (com um `mongodump` falso) e **Redis** contra um `redis-server` de verdade: o RDB volta do snapshot e sobe num segundo Redis com as mesmas chaves;
 - a **restauração real**;
 - a verificação do repositório;
 - a retenção;
@@ -148,7 +193,7 @@ Quer backup monitorado nos servidores da sua empresa sem ter que pensar nisso? [
 <a name="english"></a>
 ## English
 
-A backup kit for Linux servers. It takes consistent database dumps (SQLite `.backup` with an integrity check, `mysqldump --single-transaction`, `pg_dump -Fc`), runs an encrypted [restic](https://restic.net) backup to **Cloudflare R2** (or any restic backend), applies retention, verifies the repository weekly and exposes **Zabbix** items, so you get an alert when backups stop.
+A backup kit for Linux servers. It takes consistent database dumps (SQLite `.backup` with an integrity check, `mysqldump --single-transaction`, `pg_dump -Fc`, `mongodump --archive --gzip`, `redis-cli --rdb`), runs an encrypted [restic](https://restic.net) backup to **Cloudflare R2** (or any restic backend), applies retention, verifies the repository weekly and exposes **Zabbix** items, so you get an alert when backups stop.
 
 Optional **Telegram** alerts are sent when any step fails and once when backups recover (`NOTIFY_ON=falha|sempre|desligado`). The bot token is passed to `curl` through stdin, so it never shows up in `ps`, and a Telegram outage never breaks the backup.
 
