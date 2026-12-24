@@ -5,12 +5,14 @@
 #   sqlite    <nome> <caminho/arquivo.sqlite3>
 #   mysql     <nome> <banco> [argumentos extras do mysqldump...]
 #   postgres  <nome> <banco> [argumentos extras do pg_dump...]
+#   mongodb   <nome> <banco|todos> [argumentos extras do mongodump...]
 # Linhas vazias e começando com # são ignoradas.
 #
 # Regras:
 #   - SQLite: ".backup" (cópia consistente mesmo com o app gravando) + PRAGMA integrity_check.
 #   - MySQL/MariaDB: mysqldump --single-transaction (sem travar tabelas InnoDB), comprimido.
 #   - PostgreSQL: pg_dump -Fc (formato custom, já comprimido).
+#   - MongoDB: mongodump --archive --gzip (um arquivo só) + conferência do formato.
 #   - Cada dump é escrito num arquivo temporário e só substitui o anterior se terminar OK.
 #   - Sai com código != 0 se QUALQUER dump falhar (o backup-run.sh então não marca sucesso).
 set -uo pipefail
@@ -21,6 +23,7 @@ DUMP_DIR="${DUMP_DIR:-/var/backups/restic-dumps}"
 LOG_FILE="${LOG_FILE:-/var/log/backup-restic.log}"
 MYSQLDUMP="${MYSQLDUMP:-mysqldump}"
 PG_DUMP="${PG_DUMP:-pg_dump}"
+MONGODUMP="${MONGODUMP:-mongodump}"
 
 log() { printf '%s [dumps] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG_FILE" >&2; }
 
@@ -65,6 +68,31 @@ dump_postgres() {
     fi
 }
 
+# Um arquivo do mongodump --archive começa com o número mágico 0x8199e26d,
+# gravado em little-endian: os bytes 6d e2 99 81. Conferir isso pega o caso
+# em que o comando "deu certo" mas gravou outra coisa (mensagem de erro, vazio).
+MONGO_MAGICO="6de29981"
+arquivo_mongo_valido() {
+    gzip -t "$1" 2>/dev/null || return 1
+    [[ "$(zcat "$1" 2>/dev/null | head -c 4 | od -An -tx1 | tr -d ' \n')" == "$MONGO_MAGICO" ]]
+}
+
+dump_mongodb() {
+    local nome="$1" banco="$2"; shift 2
+    local destino="$DUMP_DIR/mongodb-$nome.archive.gz" tmp="$DUMP_DIR/.mongodb-$nome.tmp"
+    local filtro=()
+    # "todos" exporta a instância inteira (permite --oplog num replica set)
+    [[ "$banco" != "todos" ]] && filtro=( "--db=$banco" )
+    rm -f "$tmp"
+    if ! "$MONGODUMP" --quiet "--archive=$tmp" --gzip "${filtro[@]}" "$@" 2>>"$LOG_FILE"; then
+        erro mongodb "$nome" "mongodump falhou"; rm -f "$tmp"; return
+    fi
+    if ! arquivo_mongo_valido "$tmp"; then
+        erro mongodb "$nome" "arquivo gerado não é um archive do mongodump"; rm -f "$tmp"; return
+    fi
+    mv -f "$tmp" "$destino" && ok mongodb "$nome"
+}
+
 mkdir -p "$DUMP_DIR" && chmod 700 "$DUMP_DIR"
 if [[ ! -f "$DUMPS_CONF" ]]; then
     log "sem $DUMPS_CONF: nenhum banco para exportar"
@@ -85,7 +113,8 @@ while read -r tipo nome resto || [[ -n "${tipo:-}" ]]; do
         sqlite)   dump_sqlite   "$nome" "${args[0]}" ;;
         mysql)    dump_mysql    "$nome" "${args[@]}" ;;
         postgres) dump_postgres "$nome" "${args[@]}" ;;
-        *)        erro "$tipo" "$nome" "tipo desconhecido (use sqlite, mysql ou postgres)" ;;
+        mongodb)  dump_mongodb  "$nome" "${args[@]}" ;;
+        *)        erro "$tipo" "$nome" "tipo desconhecido (use sqlite, mysql, postgres ou mongodb)" ;;
     esac
 done < "$DUMPS_CONF"
 
